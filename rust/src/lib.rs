@@ -55,4 +55,5 @@ pub use error::{
 pub use ops::{Ops, PublicKeyForPartitionInfo};
 pub use verify::{
     slot_verify, HashtreeErrorMode, PartitionData, SlotVerifyData, SlotVerifyFlags, VbmetaData,
+    VbmetaDigest,
 };
