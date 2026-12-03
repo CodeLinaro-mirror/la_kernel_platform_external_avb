@@ -234,7 +234,6 @@ AvbSlotVerifyResult avb_append_options(
     AvbVBMetaImageHeader* toplevel_vbmeta,
     const uint8_t* toplevel_vbmeta_public_key_data,
     size_t toplevel_vbmeta_public_key_length,
-    AvbAlgorithmType algorithm_type,
     AvbHashtreeErrorMode hashtree_error_mode,
     AvbHashtreeErrorMode resolved_hashtree_error_mode) {
   AvbSlotVerifyResult ret;
@@ -303,59 +302,33 @@ AvbSlotVerifyResult avb_append_options(
   /* Set androidboot.vbmeta.{hash_alg, size, digest} - use same hash
    * function as is used to sign vbmeta.
    */
-  switch (algorithm_type) {
-    /* Explicit fallthrough. */
-    case AVB_ALGORITHM_TYPE_NONE:
-    case AVB_ALGORITHM_TYPE_SHA256_RSA2048:
-    case AVB_ALGORITHM_TYPE_SHA256_RSA4096:
-    case AVB_ALGORITHM_TYPE_SHA256_RSA8192:
-    case AVB_ALGORITHM_TYPE_MLDSA65:
-    case AVB_ALGORITHM_TYPE_MLDSA87: {
-      size_t n, total_size = 0;
-      uint8_t vbmeta_digest[AVB_SHA256_DIGEST_SIZE];
-      avb_slot_verify_data_calculate_vbmeta_digest(
-          slot_data, AVB_DIGEST_TYPE_SHA256, vbmeta_digest);
-      for (n = 0; n < slot_data->num_vbmeta_images; n++) {
-        total_size += slot_data->vbmeta_images[n].vbmeta_size;
-      }
-      if (!cmdline_append_option(
-              slot_data, "androidboot.vbmeta.hash_alg", "sha256") ||
-          !cmdline_append_uint64_base10(
-              slot_data, "androidboot.vbmeta.size", total_size) ||
-          !cmdline_append_hex(slot_data,
-                              "androidboot.vbmeta.digest",
-                              vbmeta_digest,
-                              AVB_SHA256_DIGEST_SIZE)) {
-        ret = AVB_SLOT_VERIFY_RESULT_ERROR_OOM;
-        goto out;
-      }
-    } break;
-    /* Explicit fallthrough. */
-    case AVB_ALGORITHM_TYPE_SHA512_RSA2048:
-    case AVB_ALGORITHM_TYPE_SHA512_RSA4096:
-    case AVB_ALGORITHM_TYPE_SHA512_RSA8192: {
-      size_t n, total_size = 0;
-      uint8_t vbmeta_digest[AVB_SHA512_DIGEST_SIZE];
-      avb_slot_verify_data_calculate_vbmeta_digest(
-          slot_data, AVB_DIGEST_TYPE_SHA512, vbmeta_digest);
-      for (n = 0; n < slot_data->num_vbmeta_images; n++) {
-        total_size += slot_data->vbmeta_images[n].vbmeta_size;
-      }
-      if (!cmdline_append_option(
-              slot_data, "androidboot.vbmeta.hash_alg", "sha512") ||
-          !cmdline_append_uint64_base10(
-              slot_data, "androidboot.vbmeta.size", total_size) ||
-          !cmdline_append_hex(slot_data,
-                              "androidboot.vbmeta.digest",
-                              vbmeta_digest,
-                              AVB_SHA512_DIGEST_SIZE)) {
-        ret = AVB_SLOT_VERIFY_RESULT_ERROR_OOM;
-        goto out;
-      }
-    } break;
-    case _AVB_ALGORITHM_NUM_TYPES:
-      __builtin_trap();
+  size_t total_size = 0;
+  uint8_t vbmeta_digest[AVB_SHA512_DIGEST_SIZE];
+  size_t digest_size = 0;
+  switch (slot_data->vbmeta_digest_type) {
+    case AVB_DIGEST_TYPE_SHA256:
+      digest_size = AVB_SHA256_DIGEST_SIZE;
       break;
+    case AVB_DIGEST_TYPE_SHA512:
+      digest_size = AVB_SHA512_DIGEST_SIZE;
+      break;
+      /* Do not add a 'default:' case here because of -Wswitch. */
+  }
+  avb_slot_verify_data_calculate_vbmeta_digest(
+      slot_data, slot_data->vbmeta_digest_type, vbmeta_digest);
+  for (size_t n = 0; n < slot_data->num_vbmeta_images; n++) {
+    total_size += slot_data->vbmeta_images[n].vbmeta_size;
+  }
+  if (!cmdline_append_option(
+          slot_data,
+          "androidboot.vbmeta.hash_alg",
+          cmdline_get_digest_name(slot_data->vbmeta_digest_type)) ||
+      !cmdline_append_uint64_base10(
+          slot_data, "androidboot.vbmeta.size", total_size) ||
+      !cmdline_append_hex(
+          slot_data, "androidboot.vbmeta.digest", vbmeta_digest, digest_size)) {
+    ret = AVB_SLOT_VERIFY_RESULT_ERROR_OOM;
+    goto out;
   }
 
   /* Set androidboot.veritymode and androidboot.vbmeta.invalidate_on_error */

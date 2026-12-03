@@ -20,7 +20,7 @@
 extern crate alloc;
 
 use crate::{
-    Ops,
+    Ops, SHA256_DIGEST_SIZE, SHA512_DIGEST_SIZE,
     descriptor::{Descriptor, DescriptorResult, get_descriptors},
     error::{
         SlotVerifyError, SlotVerifyNoDataResult, SlotVerifyResult, VbmetaVerifyResult,
@@ -30,9 +30,9 @@ use crate::{
 };
 use alloc::vec::Vec;
 use avb_bindgen::{
-    AVB_MAX_NUMBER_OF_LOADED_PARTITIONS, AVB_SHA256_DIGEST_SIZE, AVB_SHA512_DIGEST_SIZE,
-    AvbDigestType, AvbPartitionData, AvbSlotVerifyData, AvbVBMetaData, AvbVBMetaImageHeader,
-    avb_slot_verify, avb_slot_verify_data_calculate_vbmeta_digest, avb_slot_verify_data_free,
+    AVB_MAX_NUMBER_OF_LOADED_PARTITIONS, AvbDigestType, AvbPartitionData, AvbSlotVerifyData,
+    AvbVBMetaData, AvbVBMetaImageHeader, avb_slot_verify,
+    avb_slot_verify_data_calculate_vbmeta_digest, avb_slot_verify_data_free,
     avb_vbmeta_image_header_to_host_byte_order, avb_vbmeta_image_verify,
 };
 use core::{
@@ -48,6 +48,24 @@ use core::{
 pub use avb_bindgen::AvbHashtreeErrorMode as HashtreeErrorMode;
 /// `AvbSlotVerifyFlags`; see libavb docs for descriptions of each flag.
 pub use avb_bindgen::AvbSlotVerifyFlags as SlotVerifyFlags;
+
+/// Digest of all vbmeta images in a [`SlotVerifyData`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum VbmetaDigest {
+    /// SHA-256 digest.
+    Sha256([u8; SHA256_DIGEST_SIZE]),
+    /// SHA-512 digest.
+    Sha512([u8; SHA512_DIGEST_SIZE]),
+}
+
+impl AsRef<[u8]> for VbmetaDigest {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Sha256(d) => d,
+            Self::Sha512(d) => d,
+        }
+    }
+}
 
 /// Returns `Err(SlotVerifyError::Internal)` if the given pointer is `NULL`.
 fn check_nonnull<T>(ptr: *const T) -> SlotVerifyNoDataResult<()> {
@@ -436,20 +454,34 @@ impl<'a> SlotVerifyData<'a> {
         unsafe { self.raw_data.as_ref() }.resolved_hashtree_error_mode
     }
 
+    /// Calculates the digest of all vbmeta images using the hash algorithm `avb_slot_verify`
+    /// would use for `androidboot.vbmeta.digest`.
+    pub fn calculate_vbmeta_digest(&self) -> VbmetaDigest {
+        // SAFETY: `raw_data` points to a valid `AvbSlotVerifyData` object owned by us.
+        match unsafe { self.raw_data.as_ref() }.vbmeta_digest_type {
+            AvbDigestType::AVB_DIGEST_TYPE_SHA256 => {
+                VbmetaDigest::Sha256(self.calculate_sha256_digest())
+            }
+            AvbDigestType::AVB_DIGEST_TYPE_SHA512 => {
+                VbmetaDigest::Sha512(self.calculate_sha512_digest())
+            }
+        }
+    }
+
     /// Calculates the SHA-256 digest of all vbmeta images in this `SlotVerifyData`.
-    pub fn calculate_sha256_digest(&self) -> [u8; 32] {
-        let mut digest = [0; AVB_SHA256_DIGEST_SIZE as usize];
+    pub fn calculate_sha256_digest(&self) -> [u8; SHA256_DIGEST_SIZE] {
+        let mut digest = [0; SHA256_DIGEST_SIZE];
         // SAFETY:
-        // * `digest` is of size AVB_SHA256_DIGEST_SIZE, as needed by AVB_DIGEST_TYPE_SHA256.
+        // * `digest` is of size SHA256_DIGEST_SIZE, as needed by AVB_DIGEST_TYPE_SHA256.
         unsafe { self.calculate_digest(AvbDigestType::AVB_DIGEST_TYPE_SHA256, &mut digest) };
         digest
     }
 
     /// Calculates the SHA-512 digest of all vbmeta images in this `SlotVerifyData`.
-    pub fn calculate_sha512_digest(&self) -> [u8; 64] {
-        let mut digest = [0; AVB_SHA512_DIGEST_SIZE as usize];
+    pub fn calculate_sha512_digest(&self) -> [u8; SHA512_DIGEST_SIZE] {
+        let mut digest = [0; SHA512_DIGEST_SIZE];
         // SAFETY:
-        // * `digest` is of size AVB_SHA512_DIGEST_SIZE, as needed by AVB_DIGEST_TYPE_SHA512.
+        // * `digest` is of size SHA512_DIGEST_SIZE, as needed by AVB_DIGEST_TYPE_SHA512.
         unsafe { self.calculate_digest(AvbDigestType::AVB_DIGEST_TYPE_SHA512, &mut digest) };
         digest
     }

@@ -304,6 +304,12 @@ typedef struct {
  * AVB_HASHTREE_ERROR_MODE_EIO the boot loader should present a RED warning
  * screen for the user to click through before continuing to boot.
  *
+ * The |vbmeta_digest_type| field is the digest type used for the
+ * androidboot.vbmeta.{hash_alg, digest} options described above. It is
+ * selected from the signing algorithm of the top-level vbmeta struct
+ * or, if AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION is used, of the
+ * vbmeta struct of the last requested partition.
+ *
  * This struct may grow in the future without it being considered an
  * ABI break.
  */
@@ -316,6 +322,7 @@ typedef struct {
   char* cmdline;
   uint64_t rollback_indexes[AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS];
   AvbHashtreeErrorMode resolved_hashtree_error_mode;
+  AvbDigestType vbmeta_digest_type;
 } AvbSlotVerifyData;
 
 /* Calculates a digest of all vbmeta images in |data| using

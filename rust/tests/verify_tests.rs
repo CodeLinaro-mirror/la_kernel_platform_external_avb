@@ -24,12 +24,21 @@ use avb::{
     ChainPartitionDescriptor, ChainPartitionDescriptorFlags, Descriptor, HashDescriptor,
     HashDescriptorFlags, HashtreeDescriptor, HashtreeDescriptorFlags, HashtreeErrorMode, IoError,
     KernelCommandlineDescriptor, KernelCommandlineDescriptorFlags, PropertyDescriptor,
-    SlotVerifyData, SlotVerifyError, SlotVerifyFlags, SlotVerifyResult, slot_verify,
+    SlotVerifyData, SlotVerifyError, SlotVerifyFlags, SlotVerifyResult, VbmetaDigest, slot_verify,
 };
 use hex::decode;
 use std::{ffi::CString, fs, vec::Vec};
 #[cfg(feature = "uuid")]
 use uuid::uuid;
+
+fn cmdline_vbmeta_digest_hex<'a>(data: &'a SlotVerifyData<'_>) -> &'a str {
+    data.cmdline()
+        .to_str()
+        .unwrap()
+        .split(' ')
+        .find_map(|arg| arg.strip_prefix("androidboot.vbmeta.digest="))
+        .unwrap()
+}
 
 /// Initializes a `TestOps` object such that verification will succeed on `TEST_PARTITION_NAME` and
 /// `TEST_PARTITION_2_NAME`.
@@ -145,6 +154,14 @@ fn one_image_one_vbmeta_passes_verification_with_correct_data() {
     assert_eq!(
         data.resolved_hashtree_error_mode(),
         HashtreeErrorMode::AVB_HASHTREE_ERROR_MODE_EIO
+    );
+    assert_eq!(
+        data.calculate_vbmeta_digest(),
+        VbmetaDigest::Sha512(data.calculate_sha512_digest())
+    );
+    assert_eq!(
+        hex::encode(data.calculate_vbmeta_digest()),
+        cmdline_vbmeta_digest_hex(&data)
     );
 
     // Check the `VbmetaData` struct looks correct.
@@ -346,6 +363,14 @@ fn combined_image_vbmeta_partition_passes_verification() {
     );
 
     let data = result.unwrap();
+    assert_eq!(
+        data.calculate_vbmeta_digest(),
+        VbmetaDigest::Sha256(data.calculate_sha256_digest())
+    );
+    assert_eq!(
+        hex::encode(data.calculate_vbmeta_digest()),
+        cmdline_vbmeta_digest_hex(&data)
+    );
 
     // Vbmeta should indicate that it came from `TEST_PARTITION_NAME`.
     assert_eq!(data.vbmeta_data().len(), 1);
@@ -383,6 +408,14 @@ fn vbmeta_with_boot_partition_passes_verification() {
     let header = vbmeta_data.header_verified().unwrap();
     assert_eq!(header.public_key(), fs::read(TEST_PUBLIC_KEY_PATH).unwrap());
     assert_eq!(header.rollback_index_location(), 0);
+    assert_eq!(
+        data.calculate_vbmeta_digest(),
+        VbmetaDigest::Sha256(data.calculate_sha256_digest())
+    );
+    assert_eq!(
+        hex::encode(data.calculate_vbmeta_digest()),
+        cmdline_vbmeta_digest_hex(&data)
+    );
 
     // Partition should indicate that it came from `boot`, but only contain the image contents.
     assert_eq!(data.partition_data().len(), 1);
@@ -863,6 +896,15 @@ fn verify_chain_partition_descriptor() {
     let result = verify_two_images(&mut ops);
 
     let data = result.unwrap();
+    // Digest hash follows top-level vbmeta (SHA512_RSA4096), not chained SHA256_RSA8192.
+    assert_eq!(
+        data.calculate_vbmeta_digest(),
+        VbmetaDigest::Sha512(data.calculate_sha512_digest())
+    );
+    assert_eq!(
+        hex::encode(data.calculate_vbmeta_digest()),
+        cmdline_vbmeta_digest_hex(&data)
+    );
     // We should have two vbmeta images - one from the "vbmeta" partition, the other embedded
     // in the footer of TEST_PARTITION_2_NAME.
     let vbmetas = data.vbmeta_data();
