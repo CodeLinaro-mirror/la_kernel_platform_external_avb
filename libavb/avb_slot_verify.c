@@ -561,6 +561,32 @@ out:
   return ret;
 }
 
+/* Returns the digest type to use for the digest of all vbmeta images when the
+ * vbmeta struct is signed with |algorithm_type|.
+ */
+static AvbDigestType get_vbmeta_digest_type(AvbAlgorithmType algorithm_type) {
+  switch (algorithm_type) {
+    /* Explicit fallthrough. */
+    case AVB_ALGORITHM_TYPE_NONE:
+    case AVB_ALGORITHM_TYPE_SHA256_RSA2048:
+    case AVB_ALGORITHM_TYPE_SHA256_RSA4096:
+    case AVB_ALGORITHM_TYPE_SHA256_RSA8192:
+    case AVB_ALGORITHM_TYPE_MLDSA65:
+    case AVB_ALGORITHM_TYPE_MLDSA87:
+      return AVB_DIGEST_TYPE_SHA256;
+    /* Explicit fallthrough. */
+    case AVB_ALGORITHM_TYPE_SHA512_RSA2048:
+    case AVB_ALGORITHM_TYPE_SHA512_RSA4096:
+    case AVB_ALGORITHM_TYPE_SHA512_RSA8192:
+      return AVB_DIGEST_TYPE_SHA512;
+    case _AVB_ALGORITHM_NUM_TYPES:
+      break;
+      /* Do not add a 'default:' case here because of -Wswitch. */
+  }
+
+  avb_fatal("Unknown algorithm type.\n");
+}
+
 static AvbSlotVerifyResult load_and_verify_vbmeta(
     AvbOps* ops,
     const char* const* requested_partitions,
@@ -574,7 +600,6 @@ static AvbSlotVerifyResult load_and_verify_vbmeta(
     const uint8_t* expected_public_key,
     size_t expected_public_key_length,
     AvbSlotVerifyData* slot_data,
-    AvbAlgorithmType* out_algorithm_type,
     uint8_t** out_toplevel_vbmeta_public_key_data,
     size_t* out_toplevel_vbmeta_public_key_length,
     AvbCmdlineSubstList* out_additional_cmdline_subst,
@@ -800,7 +825,6 @@ static AvbSlotVerifyResult load_and_verify_vbmeta(
                                    NULL /* expected_public_key */,
                                    0 /* expected_public_key_length */,
                                    slot_data,
-                                   out_algorithm_type,
                                    out_toplevel_vbmeta_public_key_data,
                                    out_toplevel_vbmeta_public_key_length,
                                    out_additional_cmdline_subst,
@@ -1005,6 +1029,16 @@ static AvbSlotVerifyResult load_and_verify_vbmeta(
       vbmeta_header.auxiliary_data_block_size;
   vbmeta_image_data->verify_result = vbmeta_ret;
 
+  /* Select the digest type for the digest of all vbmeta images from the
+   * signing algorithm of the top-level vbmeta struct or, with
+   * AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION, of the last requested
+   * partition for backwards compatibility.
+   */
+  if (is_main_vbmeta || (flags & AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION)) {
+    slot_data->vbmeta_digest_type =
+        get_vbmeta_digest_type((AvbAlgorithmType)vbmeta_header.algorithm_type);
+  }
+
   /* If verification has been disabled by setting a bit in the image,
    * we're done... except that we need to load the entirety of the
    * requested partitions.
@@ -1117,7 +1151,6 @@ static AvbSlotVerifyResult load_and_verify_vbmeta(
                                    chain_public_key,
                                    chain_desc.public_key_len,
                                    slot_data,
-                                   NULL, /* out_algorithm_type */
                                    out_toplevel_vbmeta_public_key_data,
                                    out_toplevel_vbmeta_public_key_length,
                                    NULL, /* out_additional_cmdline_subst */
@@ -1310,10 +1343,6 @@ static AvbSlotVerifyResult load_and_verify_vbmeta(
   slot_data->rollback_indexes[rollback_index_location_to_use] =
       vbmeta_header.rollback_index;
 
-  if (out_algorithm_type != NULL) {
-    *out_algorithm_type = (AvbAlgorithmType)vbmeta_header.algorithm_type;
-  }
-
 out:
   /* If |vbmeta_image_data| isn't NULL it means that it adopted
    * |vbmeta_buf| so in that case don't free it here.
@@ -1461,7 +1490,6 @@ AvbSlotVerifyResult avb_slot_verify(AvbOps* ops,
                                     AvbSlotVerifyData** out_data) {
   AvbSlotVerifyResult ret;
   AvbSlotVerifyData* slot_data = NULL;
-  AvbAlgorithmType algorithm_type = AVB_ALGORITHM_TYPE_NONE;
   bool using_boot_for_vbmeta = false;
   AvbVBMetaImageHeader toplevel_vbmeta;
   uint8_t* toplevel_vbmeta_public_key_data = NULL;
@@ -1569,7 +1597,6 @@ AvbSlotVerifyResult avb_slot_verify(AvbOps* ops,
           NULL /* expected_public_key */,
           0 /* expected_public_key_length */,
           slot_data,
-          &algorithm_type,
           NULL /* out_toplevel_vbmeta_public_key_data */,
           NULL /* out_toplevel_vbmeta_public_key_length */,
           additional_cmdline_subst,
@@ -1593,7 +1620,6 @@ AvbSlotVerifyResult avb_slot_verify(AvbOps* ops,
                                  NULL /* expected_public_key */,
                                  0 /* expected_public_key_length */,
                                  slot_data,
-                                 &algorithm_type,
                                  &toplevel_vbmeta_public_key_data,
                                  &toplevel_vbmeta_public_key_length,
                                  additional_cmdline_subst,
@@ -1678,7 +1704,6 @@ AvbSlotVerifyResult avb_slot_verify(AvbOps* ops,
                                  &toplevel_vbmeta,
                                  toplevel_vbmeta_public_key_data,
                                  toplevel_vbmeta_public_key_length,
-                                 algorithm_type,
                                  hashtree_error_mode,
                                  resolved_hashtree_error_mode);
     if (sub_ret != AVB_SLOT_VERIFY_RESULT_OK) {

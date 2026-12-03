@@ -108,6 +108,7 @@ TEST_F(AvbSlotVerifyTest, Basic) {
       "androidboot.vbmeta.invalidate_on_error=yes "
       "androidboot.veritymode=enforcing",
       std::string(slot_data->cmdline));
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA256, slot_data->vbmeta_digest_type);
   uint8_t vbmeta_digest[AVB_SHA256_DIGEST_SIZE];
   avb_slot_verify_data_calculate_vbmeta_digest(
       slot_data, AVB_DIGEST_TYPE_SHA256, vbmeta_digest);
@@ -153,6 +154,7 @@ TEST_F(AvbSlotVerifyTest, BasicSha512) {
       "androidboot.vbmeta.invalidate_on_error=yes "
       "androidboot.veritymode=enforcing",
       std::string(slot_data->cmdline));
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA512, slot_data->vbmeta_digest_type);
   uint8_t vbmeta_digest[AVB_SHA512_DIGEST_SIZE];
   avb_slot_verify_data_calculate_vbmeta_digest(
       slot_data, AVB_DIGEST_TYPE_SHA512, vbmeta_digest);
@@ -1558,6 +1560,7 @@ TEST_F(AvbSlotVerifyTest, HashDescriptorInChainedPartition) {
   for (size_t n = 2; n < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS; n++) {
     EXPECT_EQ(0UL, slot_data->rollback_indexes[n]);
   }
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA256, slot_data->vbmeta_digest_type);
   uint8_t vbmeta_digest[AVB_SHA256_DIGEST_SIZE];
   avb_slot_verify_data_calculate_vbmeta_digest(
       slot_data, AVB_DIGEST_TYPE_SHA256, vbmeta_digest);
@@ -1717,6 +1720,7 @@ TEST_F(AvbSlotVerifyTest, HashDescriptorInChainedPartitionNoAB) {
     EXPECT_EQ(0UL, slot_data->rollback_indexes[n]);
   }
 
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA256, slot_data->vbmeta_digest_type);
   uint8_t vbmeta_digest[AVB_SHA256_DIGEST_SIZE];
   avb_slot_verify_data_calculate_vbmeta_digest(
       slot_data, AVB_DIGEST_TYPE_SHA256, vbmeta_digest);
@@ -2034,6 +2038,7 @@ TEST_F(AvbSlotVerifyTest, HashDescriptorInOtherVBMetaPartition) {
   for (size_t n = 2; n < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS; n++) {
     EXPECT_EQ(0UL, slot_data->rollback_indexes[n]);
   }
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA256, slot_data->vbmeta_digest_type);
   uint8_t vbmeta_digest[AVB_SHA256_DIGEST_SIZE];
   avb_slot_verify_data_calculate_vbmeta_digest(
       slot_data, AVB_DIGEST_TYPE_SHA256, vbmeta_digest);
@@ -2705,6 +2710,77 @@ TEST_F(AvbSlotVerifyTest, NoVBMetaPartitionFlag) {
                             AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
                             &slot_data));
   EXPECT_EQ(nullptr, slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, NoVBMetaPartitionFlagMixedAlgorithms) {
+  const size_t foo_partition_size = 16 * 1024 * 1024;
+  const size_t bar_partition_size = 32 * 1024 * 1024;
+  std::string foo_path = GenerateImage("foo_a.img", 5 * 1024 * 1024);
+  std::string bar_path = GenerateImage("bar_a.img", 10 * 1024 * 1024);
+
+  EXPECT_COMMAND(0,
+                 "./avbtool.py add_hash_footer"
+                 " --image %s"
+                 " --partition_name foo"
+                 " --partition_size %zd"
+                 " --salt deadbeef"
+                 " --internal_release_string \"\""
+                 " --algorithm SHA512_RSA4096"
+                 " --key test/data/testkey_rsa4096.pem"
+                 " --rollback_index 42",
+                 foo_path.c_str(),
+                 foo_partition_size);
+
+  EXPECT_COMMAND(0,
+                 "./avbtool.py add_hash_footer"
+                 " --image %s"
+                 " --partition_name bar"
+                 " --partition_size %zd"
+                 " --salt deadbeef"
+                 " --internal_release_string \"\""
+                 " --algorithm SHA256_RSA2048"
+                 " --key test/data/testkey_rsa2048.pem"
+                 " --rollback_index 43",
+                 bar_path.c_str(),
+                 bar_partition_size);
+
+  ops_.set_expected_public_key_for_partition(
+      "foo_a", PublicKeyAVB("test/data/testkey_rsa4096.pem"), 1);
+  ops_.set_expected_public_key_for_partition(
+      "bar_a", PublicKeyAVB("test/data/testkey_rsa2048.pem"), 2);
+  ops_.set_stored_rollback_indexes({{0, 1000}, {1, 10}, {2, 11}});
+
+  // The digest type is selected from the last requested partition.
+  AvbSlotVerifyData* slot_data = NULL;
+  const char* foo_then_bar[] = {"foo", "bar", NULL};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_OK,
+            avb_slot_verify(ops_.avb_ops(),
+                            foo_then_bar,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_NE(nullptr, slot_data);
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA256, slot_data->vbmeta_digest_type);
+  EXPECT_NE(std::string::npos,
+            std::string(slot_data->cmdline)
+                .find("androidboot.vbmeta.hash_alg=sha256 "));
+  avb_slot_verify_data_free(slot_data);
+
+  const char* bar_then_foo[] = {"bar", "foo", NULL};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_OK,
+            avb_slot_verify(ops_.avb_ops(),
+                            bar_then_foo,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_NE(nullptr, slot_data);
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA512, slot_data->vbmeta_digest_type);
+  EXPECT_NE(std::string::npos,
+            std::string(slot_data->cmdline)
+                .find("androidboot.vbmeta.hash_alg=sha512 "));
+  avb_slot_verify_data_free(slot_data);
 }
 
 TEST_F(AvbSlotVerifyTest, PublicKeyMetadata) {
@@ -4258,6 +4334,55 @@ TEST_F(AvbSlotVerifyTestWithPersistentDigest, Basic_Hashtree_NoAutoInit) {
   SetupWithHashtreeDescriptor();
   // Explicitly do not store any persistent digest.
   Verify(false /* expect_success */);
+}
+
+TEST_F(AvbSlotVerifyTestWithPersistentDigest,
+       Hashtree_NoAutoInit_AllowVerificationError) {
+  const size_t factory_partition_size = 16 * 1024 * 1024;
+  const size_t factory_image_size = 5 * 1024 * 1024;
+  std::string factory_path = GenerateImage("factory.img", factory_image_size);
+
+  EXPECT_COMMAND(0,
+                 "./avbtool.py add_hashtree_footer"
+                 " --image %s"
+                 " --rollback_index 0"
+                 " --partition_name factory"
+                 " --partition_size %zd"
+                 " --hash_algorithm sha1"
+                 " --internal_release_string \"\""
+                 " --use_persistent_digest --do_not_use_ab",
+                 factory_path.c_str(),
+                 factory_partition_size);
+
+  GenerateVBMetaImage(
+      "vbmeta_a.img",
+      "SHA512_RSA2048",
+      0,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--internal_release_string \"\" "
+                                  "--include_descriptors_from_image %s ",
+                                  factory_path.c_str()));
+
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  // Explicitly do not store any persistent digest. This is a verification
+  // error, but the vbmeta digest must still use the hash function of the
+  // algorithm used to sign vbmeta.
+  AvbSlotVerifyData* slot_data = NULL;
+  const char* requested_partitions[] = {"factory", NULL};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_VERIFICATION,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  ASSERT_NE(nullptr, slot_data);
+  EXPECT_EQ(AVB_DIGEST_TYPE_SHA512, slot_data->vbmeta_digest_type);
+  EXPECT_NE(std::string::npos,
+            std::string(slot_data->cmdline)
+                .find("androidboot.vbmeta.hash_alg=sha512 "));
+  avb_slot_verify_data_free(slot_data);
 }
 
 class AvbSlotVerifyTestWithPersistentDigest_Hashtree_InvalidDigestLength
