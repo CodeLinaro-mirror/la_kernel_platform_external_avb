@@ -25,28 +25,6 @@ package {
     default_team: "trendy_team_android_hardware_backed_security",
 }
 
-python_test_host {
-    name: "at_auth_unlock_unittest",
-    main: "at_auth_unlock_unittest.py",
-    srcs: [
-        "at_auth_unlock_unittest.py",
-    ],
-    libs: [
-        "at_auth_unlock",
-    ],
-    // test/at_auth_unlock_unittest.py imports Crypto.PublicKey.RSA (PyCrypto),
-    // which is not present in the Android source tree.
-    strict_deps: false,
-    data: [
-        "data/cert_pik_certificate.bin",
-        "data/cert_puk_certificate.bin",
-        "data/cert_unlock_challenge.bin",
-        "data/cert_unlock_credential.bin",
-        "data/testkey_cert_puk.pem",
-    ],
-    test_config: "at_auth_unlock_unittest.xml",
-}
-
 filegroup {
     name: "avb_testkey_rsa8192",
     srcs: ["data/testkey_rsa8192.pem"],

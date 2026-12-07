@@ -5599,7 +5599,9 @@ class AvbTool(object):
                             type=argparse.FileType('rb'),
                             required=True)
     sub_parser.add_argument('--challenge',
-                            help='Path to the challenge to sign (optional). If '
+                            help='Path to the challenge to sign (optional). '
+                                 'This must be the raw 16-byte challenge, not '
+                                 'the full AvbCertUnlockChallenge struct. If '
                                  'this is not provided the challenge signature '
                                  'field is omitted and can be concatenated '
                                  'later.',
