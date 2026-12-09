@@ -69,7 +69,11 @@ AvbIOResult avb_cert_validate_vbmeta_public_key(
     size_t public_key_metadata_length,
     bool* out_is_trusted);
 
-/* Generates a challenge which can be used to create an unlock credential. */
+/* Generates a challenge which can be used to create an unlock credential.
+ *
+ * See the "Authenticated Unlock" section of README.md for the end-to-end
+ * unlock flow, including how to create a credential with avbtool.
+ */
 AvbIOResult avb_cert_generate_unlock_challenge(
     AvbCertOps* cert_ops, AvbCertUnlockChallenge* out_unlock_challenge);
 

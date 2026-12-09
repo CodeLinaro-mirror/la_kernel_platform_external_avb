@@ -22,6 +22,7 @@ Verified Boot 2.0. Usually AVB is used to refer to this codebase.
 * [Device Integration](#device-integration)
     + [System Dependencies](#system-dependencies)
     + [Locked and Unlocked mode](#locked-and-unlocked-mode)
+      + [Authenticated Unlock](#authenticated-unlock)
     + [Tamper-evident Storage](#tamper_evident-storage)
     + [Named Persistent Values](#named-persistent-values)
     + [Persistent Digests](#persistent-digests)
@@ -828,6 +829,62 @@ the device is required to use full disk encryption, then a less
 intensive wipe is required for UNLOCKED to LOCKED. Depending on the
 device form-factor and intended use, the user should be prompted to
 confirm before any data is erased.
+
+### Authenticated Unlock
+
+Devices using `libavb_cert` can additionally require an *authenticated
+unlock*, where the transition to the UNLOCKED state is only allowed after the
+host presents a credential signed by a Product Unlock Key (PUK) that chains up
+to the device's Product Root Key (PRK). This uses a simple challenge-response
+protocol:
+
+1. The device generates a random challenge using
+   `avb_cert_generate_unlock_challenge()`, which returns an
+   `AvbCertUnlockChallenge` struct (see `libavb_cert/avb_cert_types.h`).
+2. The host signs the challenge with the PUK private key and packages the
+   signature together with the Product Intermediate Key (PIK) and PUK
+   certificates into an `AvbCertUnlockCredential` struct.
+3. The device validates the credential using
+   `avb_cert_validate_unlock_credential()` and, if it is trusted, transitions
+   to the UNLOCKED state.
+
+`libavb_cert` does not define the transport for these structs; the bootloader
+is responsible for exposing them, typically as `fastboot` OEM commands.
+
+The PIK and PUK certificates used to create the credential are generated once,
+ahead of time, using `avbtool make_certificate`. Each unlock then uses
+`avbtool make_cert_unlock_credential` to sign the device's challenge. See the
+`--help` output of each command for details.
+
+The example below assumes the bootloader implements
+`fastboot oem get-auth-unlock-challenge` and `fastboot oem auth-unlock`.
+Substitute whatever commands your bootloader implements.
+
+```shell
+# 1. Request a challenge and download the 52-byte AvbCertUnlockChallenge struct.
+$ fastboot oem get-auth-unlock-challenge
+$ fastboot get_staged challenge_struct.bin
+
+# 2. Extract the raw 16-byte challenge, which is what avbtool expects (not the
+#    full AvbCertUnlockChallenge struct). The struct is a 4-byte version
+#    followed by the 32-byte SHA-256 hash of the product ID and the 16-byte
+#    challenge. The product ID hash can be compared against the subject of the
+#    PUK certificate to select the correct credentials when managing multiple
+#    products.
+$ tail -c 16 challenge_struct.bin > challenge.bin
+
+# 3. Create the signed AvbCertUnlockCredential.
+$ avbtool make_cert_unlock_credential \
+    --intermediate_key_certificate pik_certificate.bin \
+    --unlock_key_certificate puk_certificate.bin \
+    --challenge challenge.bin \
+    --unlock_key puk.pem \
+    --output credential.bin
+
+# 4. Send the credential to the device and unlock.
+$ fastboot stage credential.bin
+$ fastboot oem auth-unlock
+```
 
 ## Tamper-evident Storage
 
