@@ -32,6 +32,8 @@
 #include <libavb/avb_sha.h>
 #include <libavb/libavb.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <iostream>
 
@@ -4145,6 +4147,36 @@ class AvbToolResignImageTest : public AvbToolTest {
     ASSERT_TRUE(base::AppendToFile(
         base::FilePath(image_path), footer_blob.data(), footer_blob.size()));
   }
+
+  std::string ReadFile(const std::filesystem::path& path) {
+    std::string data;
+    EXPECT_TRUE(android::base::ReadFileToString(path.string(), &data)) << path;
+    return data;
+  }
+
+  void ResignImageToOutput(int expected_exit,
+                           const std::filesystem::path& image_path,
+                           const std::filesystem::path& output_path,
+                           const std::string& extra_args = "") {
+    EXPECT_COMMAND(expected_exit,
+                   "./avbtool.py resign_image"
+                   " --image %s"
+                   " --output %s"
+                   " --key test/data/testkey_rsa4096.pem"
+                   " --algorithm SHA256_RSA4096"
+                   " %s",
+                   image_path.c_str(),
+                   output_path.c_str(),
+                   extra_args.c_str());
+  }
+
+  void VerifyImageWithRsa4096(const std::filesystem::path& image_path) {
+    EXPECT_COMMAND(0,
+                   "./avbtool.py verify_image"
+                   " --image %s"
+                   " --key test/data/testkey_rsa4096.pem",
+                   image_path.c_str());
+  }
 };
 
 // Partition WithFooter Tests
@@ -4858,5 +4890,275 @@ TEST_F(AvbToolResignImageTest, ResignImageOverflowFailsBeforeSigning) {
   ASSERT_TRUE(android::base::ReadFileToString(vbmeta_image_path_.string(),
                                               &current_bytes));
   EXPECT_EQ(original_bytes, current_bytes);
+}
+
+TEST_F(AvbToolResignImageTest,
+       LooseImage_ResignToOutput_PreservesInputAndHeader) {
+  const size_t kPartitionSize = 1024 * 1024;
+  const size_t kImageSize = 512 * 1024;
+  GeneratePartitionWithFooter("boot.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              kPartitionSize,
+                              kImageSize);
+  std::string boot_path = (testdir_ / "boot.img").string();
+
+  GenerateVBMetaImage(
+      "vbmeta.img",
+      "SHA256_RSA2048",
+      42,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--flags 1"
+                                  " --padding_size 65536"
+                                  " --prop foo:bar"
+                                  " --include_descriptors_from_image %s",
+                                  boot_path.c_str()));
+
+  std::string original_vbmeta_bytes = ReadFile(vbmeta_image_path_);
+  ASSERT_EQ(65536u, original_vbmeta_bytes.size());
+
+  std::filesystem::path output_path = testdir_ / "vbmeta-resigned.img";
+  const bool is_non_root = (geteuid() != 0);
+  if (is_non_root) {
+    ASSERT_EQ(0, chmod(vbmeta_image_path_.c_str(), 0444));
+  }
+  ResignImageToOutput(0, vbmeta_image_path_, output_path);
+  if (is_non_root) {
+    EXPECT_EQ(0, chmod(vbmeta_image_path_.c_str(), 0644));
+  }
+
+  EXPECT_EQ(original_vbmeta_bytes, ReadFile(vbmeta_image_path_));
+
+  std::string resigned_bytes = ReadFile(output_path);
+  ASSERT_EQ(65536u, resigned_bytes.size());
+
+  const uint8_t* pk_data = nullptr;
+  size_t pk_len = 0;
+  EXPECT_EQ(AVB_VBMETA_VERIFY_RESULT_OK,
+            avb_vbmeta_image_verify(
+                reinterpret_cast<const uint8_t*>(resigned_bytes.data()),
+                resigned_bytes.size(),
+                &pk_data,
+                &pk_len));
+
+  std::string expected_pk = PublicKeyAVB("test/data/testkey_rsa4096.pem");
+  EXPECT_EQ(expected_pk.size(), pk_len);
+  EXPECT_EQ(0, memcmp(expected_pk.data(), pk_data, pk_len));
+
+  AvbVBMetaImageHeader h;
+  avb_vbmeta_image_header_to_host_byte_order(
+      reinterpret_cast<const AvbVBMetaImageHeader*>(resigned_bytes.data()), &h);
+  EXPECT_EQ(42u, h.rollback_index);
+  EXPECT_EQ(1u, h.flags);
+
+  std::string resigned_info = InfoImage(output_path.c_str());
+  EXPECT_NE(std::string::npos, resigned_info.find("Prop: foo -> 'bar'"));
+  EXPECT_NE(std::string::npos,
+            resigned_info.find("Partition Name:        test"));
+}
+
+TEST_F(AvbToolResignImageTest, ResignImage_OutputFooterSparseAndSameFile) {
+  const size_t partition_size = 1024 * 1024;
+  const size_t image_size = 512 * 1024;
+  std::filesystem::create_directories(testdir_ / "footer_in");
+  std::filesystem::create_directories(testdir_ / "footer_out");
+  GeneratePartitionWithFooter("footer_in/test.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              partition_size,
+                              image_size);
+  std::filesystem::path boot_path = testdir_ / "footer_in" / "test.img";
+  std::string original_boot_bytes = ReadFile(boot_path);
+
+  std::filesystem::path resigned_boot_path =
+      testdir_ / "footer_out" / "test.img";
+  ResignImageToOutput(0, boot_path, resigned_boot_path);
+  EXPECT_EQ(original_boot_bytes, ReadFile(boot_path));
+  VerifyImageWithRsa4096(resigned_boot_path);
+
+  // Zero-byte payload footered image (footer.vbmeta_offset == 0).
+  std::filesystem::create_directories(testdir_ / "zero_in");
+  std::filesystem::create_directories(testdir_ / "zero_out");
+  GeneratePartitionWithFooter("zero_in/test.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              partition_size,
+                              /*image_size=*/0);
+  std::filesystem::path zero_path = testdir_ / "zero_in" / "test.img";
+  std::string original_zero_bytes = ReadFile(zero_path);
+  std::filesystem::path resigned_zero_path = testdir_ / "zero_out" / "test.img";
+  ResignImageToOutput(0, zero_path, resigned_zero_path);
+  EXPECT_EQ(original_zero_bytes, ReadFile(zero_path));
+  VerifyImageWithRsa4096(resigned_zero_path);
+
+  // Sparse footer-bearing image (img2simg).
+  std::filesystem::create_directories(testdir_ / "sparse_in");
+  std::filesystem::create_directories(testdir_ / "sparse_out");
+  GeneratePartitionWithFooter("sparse_in/test.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              partition_size,
+                              image_size);
+  std::filesystem::path sparse_boot_path = testdir_ / "sparse_in" / "test.img";
+  EXPECT_COMMAND(0,
+                 "img2simg %s %s.sparse",
+                 sparse_boot_path.c_str(),
+                 sparse_boot_path.c_str());
+  EXPECT_COMMAND(
+      0, "mv %s.sparse %s", sparse_boot_path.c_str(), sparse_boot_path.c_str());
+  std::string original_sparse_bytes = ReadFile(sparse_boot_path);
+
+  std::filesystem::path sparse_resigned_path =
+      testdir_ / "sparse_out" / "test.img";
+  ResignImageToOutput(0, sparse_boot_path, sparse_resigned_path);
+  EXPECT_EQ(original_sparse_bytes, ReadFile(sparse_boot_path));
+  VerifyImageWithRsa4096(sparse_resigned_path);
+  EXPECT_NE(std::string::npos,
+            InfoImage(sparse_resigned_path.c_str()).find("(Sparse)"));
+
+  // Same-file on loose vbmeta.img.
+  GenerateVBMetaImage("vbmeta_same.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--padding_size 65536");
+  std::filesystem::path vbmeta_same_path = testdir_ / "vbmeta_same.img";
+  ResignImageToOutput(0, vbmeta_same_path, vbmeta_same_path);
+  VerifyImageWithRsa4096(vbmeta_same_path);
+
+  // Same-file on footer image.
+  std::filesystem::create_directories(testdir_ / "same_footer");
+  GeneratePartitionWithFooter("same_footer/test.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              partition_size,
+                              image_size);
+  std::filesystem::path footer_same_path =
+      testdir_ / "same_footer" / "test.img";
+  ResignImageToOutput(0, footer_same_path, footer_same_path);
+  VerifyImageWithRsa4096(footer_same_path);
+}
+
+TEST_F(AvbToolResignImageTest, ResignImage_OutputOverflowDoesNotCreateOutput) {
+  // Loose vbmeta.img overflow without --auto_resize.
+  GenerateVBMetaImage(
+      "vbmeta_small.img", "SHA256_RSA2048", 0, "test/data/testkey_rsa2048.pem");
+  std::filesystem::path vbmeta_small_path = testdir_ / "vbmeta_small.img";
+  std::filesystem::path failed_output_path = testdir_ / "vbmeta_failed_out.img";
+  ResignImageToOutput(1, vbmeta_small_path, failed_output_path);
+  EXPECT_FALSE(std::filesystem::exists(failed_output_path));
+
+  // Minimally-padded footer image overflow without --auto_resize.
+  const size_t image_size = 512 * 1024;
+  GenerateLooseImageWithMinimalPadding("footer_small.img",
+                                       "SHA256_RSA2048",
+                                       "test/data/testkey_rsa2048.pem",
+                                       image_size);
+  std::filesystem::path footer_small_path = testdir_ / "footer_small.img";
+  std::filesystem::path failed_footer_output =
+      testdir_ / "footer_failed_out.img";
+  ResignImageToOutput(1, footer_small_path, failed_footer_output);
+  EXPECT_FALSE(std::filesystem::exists(failed_footer_output));
+
+  // MAX_VBMETA_SIZE exceeded with --output + --auto_resize before signing.
+  std::string prop_path = GenerateImage("prop_out.bin", 64000);
+  GenerateVBMetaImage("vbmeta_max.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      android::base::StringPrintf("--prop_from_file blob:%s",
+                                                  prop_path.c_str()));
+  std::string original_bytes = ReadFile(vbmeta_image_path_);
+  std::filesystem::path oversized_output = testdir_ / "vbmeta_oversized.img";
+  std::filesystem::path out_txt = testdir_ / "out_oversized.txt";
+  ResignImageToOutput(
+      1,
+      vbmeta_image_path_,
+      oversized_output,
+      android::base::StringPrintf(
+          "--auto_resize --signing_helper /nonexistent/signing_helper > %s "
+          "2>&1",
+          out_txt.c_str()));
+  EXPECT_NE(std::string::npos,
+            ReadFile(out_txt).find("exceeds maximum size of 65536"));
+  EXPECT_EQ(original_bytes, ReadFile(vbmeta_image_path_));
+  EXPECT_FALSE(std::filesystem::exists(oversized_output));
+}
+
+TEST_F(AvbToolResignImageTest, ResignImageOutputSymlinkPreservedOnFailure) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "Root ignores 0444/0555 permissions";
+  }
+
+  GenerateVBMetaImage(
+      "vbmeta.img", "SHA256_RSA2048", 0, "test/data/testkey_rsa2048.pem");
+
+  // 1. Symlink pointing to a 0444 regular file.
+  std::filesystem::path ro_target = testdir_ / "readonly_target.img";
+  const std::string sentinel = "sentinel_symlink_bytes";
+  ASSERT_TRUE(android::base::WriteStringToFile(sentinel, ro_target.string()));
+  ASSERT_EQ(0, chmod(ro_target.c_str(), 0444));
+  std::filesystem::path link_path = testdir_ / "out_link.img";
+  std::filesystem::create_symlink(ro_target, link_path);
+
+  ResignImageToOutput(1, vbmeta_image_path_, link_path, "--auto_resize");
+
+  EXPECT_TRUE(std::filesystem::is_symlink(link_path));
+  EXPECT_EQ(sentinel, ReadFile(ro_target));
+  EXPECT_EQ(0, chmod(ro_target.c_str(), 0644));
+
+  // 2. Dangling symlink pointing into an empty 0555 directory.
+  std::filesystem::path ro_dir = testdir_ / "ro_dir";
+  ASSERT_TRUE(std::filesystem::create_directory(ro_dir));
+  ASSERT_EQ(0, chmod(ro_dir.c_str(), 0555));
+  std::filesystem::path dangling_link = testdir_ / "dangling_link.img";
+  std::filesystem::create_symlink(ro_dir / "missing.img", dangling_link);
+
+  ResignImageToOutput(1, vbmeta_image_path_, dangling_link, "--auto_resize");
+
+  EXPECT_TRUE(std::filesystem::is_symlink(dangling_link));
+  EXPECT_EQ(0, chmod(ro_dir.c_str(), 0755));
+}
+
+TEST_F(AvbToolResignImageTest, ResignImageOutputReadOnlyTargetPreserved) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "Root ignores 0444 file permissions";
+  }
+
+  auto verify_readonly_preserved = [this](
+                                       const std::filesystem::path& input_path,
+                                       const std::filesystem::path& out_path,
+                                       const std::string& sentinel,
+                                       const std::string& extra_args) {
+    ASSERT_TRUE(android::base::WriteStringToFile(sentinel, out_path.string()));
+    ASSERT_EQ(0, chmod(out_path.c_str(), 0444));
+
+    ResignImageToOutput(1, input_path, out_path, extra_args);
+
+    EXPECT_TRUE(std::filesystem::exists(out_path));
+    EXPECT_EQ(sentinel, ReadFile(out_path));
+    EXPECT_EQ(0, chmod(out_path.c_str(), 0644));
+  };
+
+  // Standalone vbmeta.img
+  GenerateVBMetaImage(
+      "vbmeta.img", "SHA256_RSA2048", 0, "test/data/testkey_rsa2048.pem");
+  verify_readonly_preserved(vbmeta_image_path_,
+                            testdir_ / "readonly_vbmeta.img",
+                            "sentinel_vbmeta_bytes",
+                            "--auto_resize");
+
+  // Footered partition image
+  const size_t partition_size = 1024 * 1024;
+  const size_t image_size = 512 * 1024;
+  GeneratePartitionWithFooter("boot.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              partition_size,
+                              image_size);
+  verify_readonly_preserved(testdir_ / "boot.img",
+                            testdir_ / "readonly_boot.img",
+                            "sentinel_boot_bytes",
+                            "");
 }
 }  // namespace avb
