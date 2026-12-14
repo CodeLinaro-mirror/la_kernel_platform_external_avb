@@ -1566,6 +1566,16 @@ class ImageHandler(object):
       # Truncating to grow - just add a DONT_CARE section.
       self.append_dont_care(size - self.image_size)
 
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    self.close()
+
+  def close(self):
+    """Closes the underlying image file."""
+    self._image.close()
+
 
 class AvbDescriptor(object):
   """Class for AVB descriptor.
@@ -4594,62 +4604,39 @@ class Avb(object):
     output.seek(0)
     output.write(vbmeta_blob)
 
-  def _write_resigned_image(self, image, footer, vbmeta_blob,
-                            auto_resize):
-    """Writes the resigned vbmeta blob back to the image.
-
-    This helper encapsulates the logic for writing the new vbmeta data,
-    handling cases with and without footers, and resizing.
+  def _write_resigned_image(self, image_filename, footer, vbmeta_blob,
+                            extra_padding, src_block_size):
+    """Writes the resigned vbmeta blob to the target image.
 
     Args:
-      image: An ImageHandler object for the image being modified.
-      footer: The AvbFooter object if one exists, otherwise None.
+      image_filename: The path to the image being resigned.
+      footer: The original AvbFooter object if one exists, otherwise None.
       vbmeta_blob: The newly created and signed vbmeta data.
-      auto_resize: Boolean indicating if resizing is allowed.
+      extra_padding: Number of padding bytes to preserve original image size
+          when auto-resizing is disabled.
+      src_block_size: Block size of the source image in bytes.
     """
-
-    original_image_size = image.image_size
     if not footer:
-        if auto_resize:
-            with open(image.filename, 'wb') as f:
-                f.write(vbmeta_blob)
-        else:
-            if len(vbmeta_blob) > original_image_size:
-                raise AvbError('New vbmeta blob is larger than the original '
-                               'image. Use --auto_resize to enlarge the image.')
-            with open(image.filename, 'wb') as f:
-                f.write(vbmeta_blob)
-                padding_needed = original_image_size - len(vbmeta_blob)
-                if padding_needed > 0:
-                    f.write(b'\0' * padding_needed)
-        return
+      with open(image_filename, 'wb') as out_f:
+        out_f.write(vbmeta_blob)
+        if extra_padding > 0:
+          out_f.write(b'\0' * extra_padding)
+      return
 
-
+    new_footer = AvbFooter(footer.encode())
+    new_footer.vbmeta_size = len(vbmeta_blob)
     vbmeta_blob_with_padding = vbmeta_blob + b'\0' * (
-        round_to_multiple(len(vbmeta_blob), image.block_size) -
+        round_to_multiple(len(vbmeta_blob), src_block_size) -
         len(vbmeta_blob))
-
     footer_blob_with_padding = (
-        b'\0' * (image.block_size - AvbFooter.SIZE) + footer.encode())
+        b'\0' * (src_block_size - AvbFooter.SIZE) + new_footer.encode())
 
-    min_image_size = (
-        footer.vbmeta_offset +
-        len(vbmeta_blob_with_padding) +
-        len(footer_blob_with_padding))
-
-    extra_padding = 0
-    if not auto_resize:
-        if min_image_size > original_image_size:
-            raise AvbError('VbMeta has grown and there is not enough padding. '
-                           'Use --auto_resize or `avbtool resize_image` to grow '
-                           'the image.')
-        extra_padding = original_image_size - min_image_size
-
-    image.truncate(footer.vbmeta_offset)
-    image.append_raw(vbmeta_blob_with_padding)
-    if extra_padding > 0:
-        image.append_dont_care(extra_padding)
-    image.append_raw(footer_blob_with_padding)
+    with ImageHandler(image_filename) as out_image:
+      out_image.truncate(footer.vbmeta_offset)
+      out_image.append_raw(vbmeta_blob_with_padding)
+      if extra_padding > 0:
+        out_image.append_dont_care(extra_padding)
+      out_image.append_raw(footer_blob_with_padding)
 
   def _create_new_auth_blob(self, header, aux_blob, new_key, algorithm_name,
                             signing_helper, signing_helper_with_files):
@@ -4795,10 +4782,12 @@ class Avb(object):
           required but not permitted, or if any other error occurs during
           the resigning process.
     """
-    image = ImageHandler(image_filename)
-    footer, header, _descriptors, original_image_size = self._parse_image(image)
+    with ImageHandler(image_filename, read_only=True) as src_image:
+      footer, header, _descriptors, original_image_size = self._parse_image(
+          src_image)
+      src_block_size = src_image.block_size
+      vbmeta_blob = self._load_vbmeta_blob(src_image)
 
-    vbmeta_blob = self._load_vbmeta_blob(image)
     if not verify_vbmeta_signature(header, vbmeta_blob):
       raise AvbError('VBMeta signature verification failed. Refusing to '
                      'resign image.')
@@ -4815,19 +4804,38 @@ class Avb(object):
       if rollback_index is not None:
         new_header.rollback_index = rollback_index
 
+      new_vbmeta_size = (
+          AvbVBMetaHeader.SIZE +
+          new_header.authentication_data_block_size +
+          len(new_aux_blob))
+      if new_vbmeta_size > self.MAX_VBMETA_SIZE:
+        raise AvbError('VBMeta image size of {} exceeds maximum size of '
+                       '{}.'.format(new_vbmeta_size, self.MAX_VBMETA_SIZE))
+      if not footer:
+        if not auto_resize and new_vbmeta_size > original_image_size:
+          raise AvbError('New vbmeta blob is larger than the original '
+                         'image. Use --auto_resize to enlarge the image.')
+        extra_padding = (
+            0 if auto_resize else original_image_size - new_vbmeta_size)
+      else:
+        padded_vbmeta_size = round_to_multiple(new_vbmeta_size, src_block_size)
+        min_image_size = (
+            footer.vbmeta_offset + padded_vbmeta_size + src_block_size)
+        if not auto_resize and min_image_size > original_image_size:
+          raise AvbError('VbMeta has grown and there is not enough padding. '
+                         'Use --auto_resize or `avbtool resize_image` to grow '
+                         'the image.')
+        extra_padding = (
+            0 if auto_resize else original_image_size - min_image_size)
+
       new_auth_blob = self._create_new_auth_blob(
           new_header, new_aux_blob, new_key, algorithm_name, signing_helper,
           signing_helper_with_files)
 
     new_vbmeta_blob = new_header.encode() + new_auth_blob + new_aux_blob
-
-    if footer:
-        new_footer = AvbFooter(footer.encode())
-        new_footer.vbmeta_size = len(new_vbmeta_blob)
-    else:
-        new_footer = None
-
-    self._write_resigned_image(image, new_footer, new_vbmeta_blob, auto_resize)
+    assert len(new_vbmeta_blob) == new_vbmeta_size
+    self._write_resigned_image(
+        image_filename, footer, new_vbmeta_blob, extra_padding, src_block_size)
 
 def calc_hash_level_offsets(image_size, block_size, digest_size):
   """Calculate the offsets of all the hash-levels in a Merkle-tree.

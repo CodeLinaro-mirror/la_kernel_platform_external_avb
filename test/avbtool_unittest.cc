@@ -4796,4 +4796,67 @@ TEST_F(AvbToolResignImageTest,
       " Release String:           'avbtool 1.4.0'\n";
   EXPECT_DIFF(original_info, new_info, expected_diff);
 }
+
+TEST_F(AvbToolResignImageTest, ResignImageExceedsMaxVbmetaSizeFails) {
+  std::string prop_path = GenerateImage("prop.bin", 64000);
+  GenerateVBMetaImage("vbmeta.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      android::base::StringPrintf("--prop_from_file blob:%s",
+                                                  prop_path.c_str()));
+  std::string original_bytes;
+  ASSERT_TRUE(android::base::ReadFileToString(vbmeta_image_path_.string(),
+                                              &original_bytes));
+
+  std::filesystem::path out_txt = testdir_ / "out.txt";
+  EXPECT_COMMAND(1,
+                 "./avbtool.py resign_image"
+                 " --image %s"
+                 " --key test/data/testkey_rsa4096.pem"
+                 " --algorithm SHA256_RSA4096"
+                 " --auto_resize"
+                 " --signing_helper /nonexistent/signing_helper > %s 2>&1",
+                 vbmeta_image_path_.c_str(),
+                 out_txt.c_str());
+
+  std::string output_str;
+  ASSERT_TRUE(android::base::ReadFileToString(out_txt.string(), &output_str));
+  EXPECT_NE(std::string::npos,
+            output_str.find("exceeds maximum size of 65536"));
+
+  std::string current_bytes;
+  ASSERT_TRUE(android::base::ReadFileToString(vbmeta_image_path_.string(),
+                                              &current_bytes));
+  EXPECT_EQ(original_bytes, current_bytes);
+}
+
+TEST_F(AvbToolResignImageTest, ResignImageOverflowFailsBeforeSigning) {
+  GenerateVBMetaImage(
+      "vbmeta.img", "SHA256_RSA2048", 0, "test/data/testkey_rsa2048.pem");
+  std::string original_bytes;
+  ASSERT_TRUE(android::base::ReadFileToString(vbmeta_image_path_.string(),
+                                              &original_bytes));
+
+  std::filesystem::path out_txt = testdir_ / "out.txt";
+  EXPECT_COMMAND(1,
+                 "./avbtool.py resign_image"
+                 " --image %s"
+                 " --key test/data/testkey_rsa4096.pem"
+                 " --algorithm SHA256_RSA4096"
+                 " --signing_helper /nonexistent/signing_helper > %s 2>&1",
+                 vbmeta_image_path_.c_str(),
+                 out_txt.c_str());
+
+  std::string output_str;
+  ASSERT_TRUE(android::base::ReadFileToString(out_txt.string(), &output_str));
+  EXPECT_NE(
+      std::string::npos,
+      output_str.find("New vbmeta blob is larger than the original image"));
+
+  std::string current_bytes;
+  ASSERT_TRUE(android::base::ReadFileToString(vbmeta_image_path_.string(),
+                                              &current_bytes));
+  EXPECT_EQ(original_bytes, current_bytes);
+}
 }  // namespace avb
