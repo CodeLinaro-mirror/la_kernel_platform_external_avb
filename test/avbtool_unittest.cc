@@ -4957,6 +4957,108 @@ TEST_F(AvbToolResignImageTest,
             resigned_info.find("Partition Name:        test"));
 }
 
+TEST_F(AvbToolResignImageTest,
+       LooseImage_ResignWithOutputAndKernelCmdline_PreservesHeaderAndSize) {
+  const size_t kPartitionSize = 1024 * 1024;
+  const size_t kImageSize = 512 * 1024;
+  GeneratePartitionWithFooter("boot.img",
+                              "SHA256_RSA2048",
+                              "test/data/testkey_rsa2048.pem",
+                              kPartitionSize,
+                              kImageSize);
+  std::string boot_path = (testdir_ / "boot.img").string();
+  std::string md_path = GenerateImage("md.bin", 1536);
+  std::string md_data = ReadFile(md_path);
+
+  GenerateVBMetaImage(
+      "vbmeta.img",
+      "SHA256_RSA2048",
+      42,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--flags 1"
+                                  " --padding_size 65536"
+                                  " --public_key_metadata %s"
+                                  " --kernel_cmdline \"existing=1\""
+                                  " --prop foo:bar"
+                                  " --include_descriptors_from_image %s",
+                                  md_path.c_str(),
+                                  boot_path.c_str()));
+
+  std::string original_vbmeta_bytes = ReadFile(vbmeta_image_path_);
+  ASSERT_EQ(65536u, original_vbmeta_bytes.size());
+
+  std::filesystem::path output_path = testdir_ / "vbmeta-insecure.img";
+  ResignImageToOutput(0,
+                      vbmeta_image_path_,
+                      output_path,
+                      "--kernel_cmdline \"androidboot.insecure=1\""
+                      " --kernel_cmdline \"extra=2\"");
+
+  // Assert vbmeta.img bytes are byte-for-byte unchanged.
+  EXPECT_EQ(original_vbmeta_bytes, ReadFile(vbmeta_image_path_));
+
+  // Assert vbmeta-insecure.img size is 65536.
+  std::string insecure_bytes = ReadFile(output_path);
+  ASSERT_EQ(65536u, insecure_bytes.size());
+
+  // avb_vbmeta_image_verify() succeeds with testkey_rsa4096.
+  const uint8_t* pk_data = nullptr;
+  size_t pk_len = 0;
+  EXPECT_EQ(AVB_VBMETA_VERIFY_RESULT_OK,
+            avb_vbmeta_image_verify(
+                reinterpret_cast<const uint8_t*>(insecure_bytes.data()),
+                insecure_bytes.size(),
+                &pk_data,
+                &pk_len));
+
+  // Verify key matches testkey_rsa4096.
+  std::string expected_pk = PublicKeyAVB("test/data/testkey_rsa4096.pem");
+  EXPECT_EQ(expected_pk.size(), pk_len);
+  EXPECT_EQ(0, memcmp(expected_pk.data(), pk_data, pk_len));
+
+  // Verify header fields: Rollback Index == 42, Flags == 1, Public Key Metadata
+  // matches.
+  AvbVBMetaImageHeader h;
+  avb_vbmeta_image_header_to_host_byte_order(
+      reinterpret_cast<const AvbVBMetaImageHeader*>(insecure_bytes.data()), &h);
+  EXPECT_EQ(42u, h.rollback_index);
+  EXPECT_EQ(1u, h.flags);
+  EXPECT_EQ(md_data.size(), h.public_key_metadata_size);
+  size_t pkmd_offset = sizeof(AvbVBMetaImageHeader) +
+                       h.authentication_data_block_size +
+                       h.public_key_metadata_offset;
+  EXPECT_EQ(
+      0,
+      memcmp(
+          insecure_bytes.data() + pkmd_offset, md_data.data(), md_data.size()));
+
+  // Descriptors check: foo:bar, partition descriptors, and cmdlines remain
+  // intact.
+  std::string insecure_info = InfoImage(output_path.c_str());
+  EXPECT_NE(std::string::npos, insecure_info.find("Prop: foo -> 'bar'"));
+  EXPECT_NE(std::string::npos,
+            insecure_info.find("Partition Name:        test"));
+  EXPECT_NE(std::string::npos, insecure_info.find("existing=1"));
+  EXPECT_NE(std::string::npos, insecure_info.find("androidboot.insecure=1"));
+  EXPECT_NE(std::string::npos, insecure_info.find("extra=2"));
+
+  // calculate_kernel_cmdline preserves existing=1 and appends repeated flags in
+  // exact CLI order in both hashtree states.
+  std::filesystem::path out_cmdline = testdir_ / "cmdline.txt";
+  EXPECT_COMMAND(0,
+                 "./avbtool.py calculate_kernel_cmdline --image %s > %s",
+                 output_path.c_str(),
+                 out_cmdline.c_str());
+  EXPECT_EQ("existing=1 androidboot.insecure=1 extra=2", ReadFile(out_cmdline));
+
+  EXPECT_COMMAND(0,
+                 "./avbtool.py calculate_kernel_cmdline --image %s "
+                 "--hashtree_disabled > %s",
+                 output_path.c_str(),
+                 out_cmdline.c_str());
+  EXPECT_EQ("existing=1 androidboot.insecure=1 extra=2", ReadFile(out_cmdline));
+}
+
 TEST_F(AvbToolResignImageTest, ResignImage_OutputFooterSparseAndSameFile) {
   const size_t partition_size = 1024 * 1024;
   const size_t image_size = 512 * 1024;
@@ -4972,9 +5074,16 @@ TEST_F(AvbToolResignImageTest, ResignImage_OutputFooterSparseAndSameFile) {
 
   std::filesystem::path resigned_boot_path =
       testdir_ / "footer_out" / "test.img";
-  ResignImageToOutput(0, boot_path, resigned_boot_path);
+  ResignImageToOutput(
+      0, boot_path, resigned_boot_path, "--kernel_cmdline \"extra_boot=1\"");
   EXPECT_EQ(original_boot_bytes, ReadFile(boot_path));
   VerifyImageWithRsa4096(resigned_boot_path);
+  std::filesystem::path boot_cmdline = testdir_ / "boot_cmdline.txt";
+  EXPECT_COMMAND(0,
+                 "./avbtool.py calculate_kernel_cmdline --image %s > %s",
+                 resigned_boot_path.c_str(),
+                 boot_cmdline.c_str());
+  EXPECT_EQ("extra_boot=1", ReadFile(boot_cmdline));
 
   // Zero-byte payload footered image (footer.vbmeta_offset == 0).
   std::filesystem::create_directories(testdir_ / "zero_in");
@@ -5010,11 +5119,20 @@ TEST_F(AvbToolResignImageTest, ResignImage_OutputFooterSparseAndSameFile) {
 
   std::filesystem::path sparse_resigned_path =
       testdir_ / "sparse_out" / "test.img";
-  ResignImageToOutput(0, sparse_boot_path, sparse_resigned_path);
+  ResignImageToOutput(0,
+                      sparse_boot_path,
+                      sparse_resigned_path,
+                      "--kernel_cmdline \"sparse_cmdline=1\"");
   EXPECT_EQ(original_sparse_bytes, ReadFile(sparse_boot_path));
   VerifyImageWithRsa4096(sparse_resigned_path);
   EXPECT_NE(std::string::npos,
             InfoImage(sparse_resigned_path.c_str()).find("(Sparse)"));
+  std::filesystem::path sparse_cmdline = testdir_ / "sparse_cmdline.txt";
+  EXPECT_COMMAND(0,
+                 "./avbtool.py calculate_kernel_cmdline --image %s > %s",
+                 sparse_resigned_path.c_str(),
+                 sparse_cmdline.c_str());
+  EXPECT_EQ("sparse_cmdline=1", ReadFile(sparse_cmdline));
 
   // Same-file on loose vbmeta.img.
   GenerateVBMetaImage("vbmeta_same.img",
@@ -5083,6 +5201,29 @@ TEST_F(AvbToolResignImageTest, ResignImage_OutputOverflowDoesNotCreateOutput) {
             ReadFile(out_txt).find("exceeds maximum size of 65536"));
   EXPECT_EQ(original_bytes, ReadFile(vbmeta_image_path_));
   EXPECT_FALSE(std::filesystem::exists(oversized_output));
+}
+
+TEST_F(AvbToolResignImageTest,
+       ResignImageKernelCmdlineExceedsMaxVbmetaSizeFails) {
+  GenerateVBMetaImage(
+      "vbmeta.img", "SHA256_RSA2048", 0, "test/data/testkey_rsa2048.pem");
+  std::string original_bytes = ReadFile(vbmeta_image_path_);
+
+  std::filesystem::path output_path = testdir_ / "vbmeta_oversized.img";
+  std::filesystem::path out_txt = testdir_ / "out.txt";
+  std::string oversized_cmdline(65536, 'a');
+  ResignImageToOutput(
+      1,
+      vbmeta_image_path_,
+      output_path,
+      android::base::StringPrintf("--auto_resize --kernel_cmdline %s > %s 2>&1",
+                                  oversized_cmdline.c_str(),
+                                  out_txt.c_str()));
+
+  EXPECT_NE(std::string::npos,
+            ReadFile(out_txt).find("exceeds maximum size of 65536"));
+  EXPECT_EQ(original_bytes, ReadFile(vbmeta_image_path_));
+  EXPECT_FALSE(std::filesystem::exists(output_path));
 }
 
 TEST_F(AvbToolResignImageTest, ResignImageOutputSymlinkPreservedOnFailure) {

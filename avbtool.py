@@ -4733,7 +4733,8 @@ class Avb(object):
     return bytearray(
         vbmeta_blob[aux_offset:aux_offset + header.auxiliary_data_block_size])
 
-  def _replace_public_key_in_aux_blob(self, aux_blob, header, new_key):
+  def _replace_public_key_in_aux_blob(self, aux_blob, header, new_key,
+                                      extra_descriptors_blob=b''):
     """Replaces the public key within an auxiliary data block.
 
     This function rebuilds the auxiliary data block with the new public key,
@@ -4743,17 +4744,22 @@ class Avb(object):
       aux_blob: The original auxiliary data block.
       header: The original AvbVBMetaHeader.
       new_key: The new RSAPublicKey to embed.
+      extra_descriptors_blob: Extra descriptors data to append to the existing
+        descriptors.
 
     Returns:
-      A tuple containing the new auxiliary data block (with padding) and
-      the size of the new public key.
+      A tuple containing the new auxiliary data block (with padding),
+      the size of the descriptors blob, and the size of the new public key.
     """
     encoded_new_key = new_key.encode()
     # Extract original components from the old aux_blob.
-    descriptors_blob = aux_blob[0:header.descriptors_size]
-    pkmd_offset = header.public_key_offset + header.public_key_size
-    pkmd_blob = aux_blob[pkmd_offset:pkmd_offset +
-                       header.public_key_metadata_size]
+    descriptors_blob = (
+        aux_blob[header.descriptors_offset:
+                 header.descriptors_offset + header.descriptors_size] +
+        extra_descriptors_blob)
+    pkmd_blob = aux_blob[header.public_key_metadata_offset:
+                         header.public_key_metadata_offset +
+                         header.public_key_metadata_size]
 
     # Build the new aux_blob without padding.
     new_aux_blob_unpadded = bytearray()
@@ -4763,15 +4769,16 @@ class Avb(object):
 
     # Calculate new sizes and add padding.
     new_public_key_size = len(encoded_new_key)
+    new_descriptors_size = len(descriptors_blob)
     new_aux_size = round_to_multiple(len(new_aux_blob_unpadded), 64)
 
     padding_needed = new_aux_size - len(new_aux_blob_unpadded)
     new_aux_blob_padded = new_aux_blob_unpadded + (b'\0' * padding_needed)
 
-    return new_aux_blob_padded, new_public_key_size
+    return new_aux_blob_padded, new_descriptors_size, new_public_key_size
 
-  def _prepare_resigned_header(self, header, new_alg, new_pk_size,
-                               new_aux_blob_size):
+  def _prepare_resigned_header(self, header, new_alg, new_descriptors_size,
+                               new_pk_size, new_aux_blob_size):
     """Creates a new VBMeta header for the resigned image.
 
     This function updates the header with the new algorithm and block sizes.
@@ -4779,6 +4786,7 @@ class Avb(object):
     Args:
       header: The original AvbVBMetaHeader.
       new_alg: The new Algorithm object.
+      new_descriptors_size: The size of the descriptors block.
       new_pk_size: The size of the new public key.
       new_aux_blob_size: The size of the new auxiliary data block.
 
@@ -4789,16 +4797,25 @@ class Avb(object):
     new_header.algorithm_type = new_alg.algorithm_type
     new_header.authentication_data_block_size = round_to_multiple(
         new_alg.hash_num_bytes + new_alg.signature_num_bytes, 64)
+    new_header.hash_offset = 0
     new_header.hash_size = new_alg.hash_num_bytes
-    new_header.signature_size = new_alg.signature_num_bytes
     new_header.signature_offset = new_alg.hash_num_bytes
+    new_header.signature_size = new_alg.signature_num_bytes
+    new_header.descriptors_offset = 0
+    new_header.descriptors_size = new_descriptors_size
+    new_header.public_key_offset = (
+        new_descriptors_size if new_pk_size > 0 else 0)
     new_header.public_key_size = new_pk_size
+    new_header.public_key_metadata_offset = (
+        (new_descriptors_size + new_pk_size)
+        if new_header.public_key_metadata_size > 0 else 0)
     new_header.auxiliary_data_block_size = new_aux_blob_size
     return new_header
 
   def resign_image(self, image_filename, key_path, algorithm_name,
                    signing_helper, signing_helper_with_files, auto_resize,
-                   rollback_index, *, output_filename=None):
+                   rollback_index, *, output_filename=None,
+                   kernel_cmdlines=None):
     """Resigns an image with a new key and algorithm.
 
     This method handles both images with a VBMeta footer and standalone
@@ -4820,6 +4837,7 @@ class Avb(object):
       rollback_index: If not None, the rollback index to use in the new header.
       output_filename: If specified, write the resigned image to this file
           instead of modifying image_filename in place.
+      kernel_cmdlines: List of kernel command-lines to append.
 
     Raises:
       AvbError: If the original signature cannot be verified, if resizing is
@@ -4837,15 +4855,23 @@ class Avb(object):
       raise AvbError('VBMeta signature verification failed. Refusing to '
                      'resign image.')
 
+    extra_descriptors_blob = bytearray()
+    for cmdline in (kernel_cmdlines or ()):
+      desc = AvbKernelCmdlineDescriptor()
+      desc.flags = 0
+      desc.kernel_cmdline = cmdline
+      extra_descriptors_blob.extend(desc.encode())
+
     with load_public_key(key_path) as new_key:
       new_alg = ALGORITHMS[algorithm_name]
 
       aux_blob = self._extract_aux_blob(header, vbmeta_blob)
-      new_aux_blob, new_pk_size = self._replace_public_key_in_aux_blob(
-          aux_blob, header, new_key)
+      new_aux_blob, new_descriptors_size, new_pk_size = (
+          self._replace_public_key_in_aux_blob(
+              aux_blob, header, new_key, extra_descriptors_blob))
 
-      new_header = self._prepare_resigned_header(header, new_alg, new_pk_size,
-                                                len(new_aux_blob))
+      new_header = self._prepare_resigned_header(
+          header, new_alg, new_descriptors_size, new_pk_size, len(new_aux_blob))
       if rollback_index is not None:
         new_header.rollback_index = rollback_index
 
@@ -5726,6 +5752,12 @@ class AvbTool(object):
                             help='Rollback Index',
                             type=parse_number,
                             default=None)
+    sub_parser.add_argument(
+        '--kernel_cmdline',
+        action='append',
+        default=None,
+        metavar='CMDLINE',
+        help='Kernel cmdline to append.')
 
     sub_parser.set_defaults(func=self.resign_image)
 
@@ -5973,11 +6005,16 @@ Please use '--hash_algorithm sha256'.
 
   def resign_image(self, args):
     """Implements the 'resign_image' sub-command."""
-    self.avb.resign_image(args.image, args.key, args.algorithm,
-                          args.signing_helper,
-                          args.signing_helper_with_files, args.auto_resize,
-                          args.rollback_index,
-                          output_filename=args.output)
+    self.avb.resign_image(
+        args.image,
+        args.key,
+        args.algorithm,
+        args.signing_helper,
+        args.signing_helper_with_files,
+        args.auto_resize,
+        args.rollback_index,
+        output_filename=args.output,
+        kernel_cmdlines=args.kernel_cmdline)
 
 
 if __name__ == '__main__':
