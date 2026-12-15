@@ -27,10 +27,12 @@
 import argparse
 import binascii
 import bisect
+import contextlib
 import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -1191,7 +1193,10 @@ class ImageHandler(object):
     self.image_size = self._image.tell()
 
     self._image.seek(0, os.SEEK_SET)
-    header_bin = self._image.read(struct.calcsize(self.HEADER_FORMAT))
+    header_size = struct.calcsize(self.HEADER_FORMAT)
+    header_bin = self._image.read(header_size)
+    if len(header_bin) < header_size:
+      return
     (magic, major_version, minor_version, file_hdr_sz, chunk_hdr_sz,
      block_size, self._num_total_blocks, self._num_total_chunks,
      _) = struct.unpack(self.HEADER_FORMAT, header_bin)
@@ -1202,7 +1207,7 @@ class ImageHandler(object):
       raise ValueError('Encountered sparse image format version {}.{} but '
                        'only 1.0 is supported'.format(major_version,
                                                       minor_version))
-    if file_hdr_sz != struct.calcsize(self.HEADER_FORMAT):
+    if file_hdr_sz != header_size:
       raise ValueError('Unexpected file_hdr_sz value {}.'.
                        format(file_hdr_sz))
     if chunk_hdr_sz != struct.calcsize(ImageChunk.FORMAT):
@@ -1565,6 +1570,16 @@ class ImageHandler(object):
     else:
       # Truncating to grow - just add a DONT_CARE section.
       self.append_dont_care(size - self.image_size)
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    self.close()
+
+  def close(self):
+    """Closes the underlying image file."""
+    self._image.close()
 
 
 class AvbDescriptor(object):
@@ -2587,6 +2602,17 @@ class AvbVBMetaHeader(object):
                        self.public_key_metadata_size, self.descriptors_offset,
                        self.descriptors_size, self.rollback_index, self.flags,
                        self.rollback_index_location, release_string_encoded)
+
+
+def _copy_bytes(src, dst, num_bytes, chunk_size=1024 * 1024):
+  """Copies exactly |num_bytes| from |src| to |dst|."""
+  remaining = num_bytes
+  while remaining > 0:
+    chunk = src.read(min(remaining, chunk_size))
+    if not chunk:
+      raise AvbError('Unexpected EOF while copying input image.')
+    dst.write(chunk)
+    remaining -= len(chunk)
 
 
 class Avb(object):
@@ -4594,62 +4620,65 @@ class Avb(object):
     output.seek(0)
     output.write(vbmeta_blob)
 
-  def _write_resigned_image(self, image, footer, vbmeta_blob,
-                            auto_resize):
-    """Writes the resigned vbmeta blob back to the image.
-
-    This helper encapsulates the logic for writing the new vbmeta data,
-    handling cases with and without footers, and resizing.
+  def _write_resigned_image(self, image_filename, output_filename, footer,
+                            vbmeta_blob, extra_padding, src_block_size,
+                            src_is_sparse):
+    """Writes the resigned vbmeta blob to the target image.
 
     Args:
-      image: An ImageHandler object for the image being modified.
-      footer: The AvbFooter object if one exists, otherwise None.
+      image_filename: The path to the source image being resigned.
+      output_filename: Optional path to write the resigned image to; if None
+          or referring to the same file, modifies image_filename in place.
+      footer: The original AvbFooter object if one exists, otherwise None.
       vbmeta_blob: The newly created and signed vbmeta data.
-      auto_resize: Boolean indicating if resizing is allowed.
+      extra_padding: Number of padding bytes to preserve original image size
+          when auto-resizing is disabled.
+      src_block_size: Block size of the source image in bytes.
+      src_is_sparse: Whether the source image is Android sparse format.
     """
+    in_place = (output_filename is None) or (
+        os.path.exists(output_filename) and
+        os.path.samefile(image_filename, output_filename))
+    target_filename = image_filename if in_place else output_filename
+    vbmeta_blob_with_padding = b''
+    footer_blob_with_padding = b''
+    if footer:
+      new_footer = AvbFooter(footer.encode())
+      new_footer.vbmeta_size = len(vbmeta_blob)
+      vbmeta_blob_with_padding = vbmeta_blob + b'\0' * (
+          round_to_multiple(len(vbmeta_blob), src_block_size) -
+          len(vbmeta_blob))
+      footer_blob_with_padding = (
+          b'\0' * (src_block_size - AvbFooter.SIZE) + new_footer.encode())
 
-    original_image_size = image.image_size
-    if not footer:
-        if auto_resize:
-            with open(image.filename, 'wb') as f:
-                f.write(vbmeta_blob)
-        else:
-            if len(vbmeta_blob) > original_image_size:
-                raise AvbError('New vbmeta blob is larger than the original '
-                               'image. Use --auto_resize to enlarge the image.')
-            with open(image.filename, 'wb') as f:
-                f.write(vbmeta_blob)
-                padding_needed = original_image_size - len(vbmeta_blob)
-                if padding_needed > 0:
-                    f.write(b'\0' * padding_needed)
+    created_output = not in_place and not os.path.lexists(target_filename)
+    try:
+      if not footer:
+        with open(target_filename, 'wb') as out_f:
+          out_f.write(vbmeta_blob)
+          if extra_padding > 0:
+            out_f.write(b'\0' * extra_padding)
         return
 
+      if not in_place:
+        with open(image_filename, 'rb') as src_f, \
+             open(target_filename, 'wb') as dst_f:
+          if src_is_sparse:
+            shutil.copyfileobj(src_f, dst_f)
+          else:
+            _copy_bytes(src_f, dst_f, footer.vbmeta_offset)
 
-    vbmeta_blob_with_padding = vbmeta_blob + b'\0' * (
-        round_to_multiple(len(vbmeta_blob), image.block_size) -
-        len(vbmeta_blob))
-
-    footer_blob_with_padding = (
-        b'\0' * (image.block_size - AvbFooter.SIZE) + footer.encode())
-
-    min_image_size = (
-        footer.vbmeta_offset +
-        len(vbmeta_blob_with_padding) +
-        len(footer_blob_with_padding))
-
-    extra_padding = 0
-    if not auto_resize:
-        if min_image_size > original_image_size:
-            raise AvbError('VbMeta has grown and there is not enough padding. '
-                           'Use --auto_resize or `avbtool resize_image` to grow '
-                           'the image.')
-        extra_padding = original_image_size - min_image_size
-
-    image.truncate(footer.vbmeta_offset)
-    image.append_raw(vbmeta_blob_with_padding)
-    if extra_padding > 0:
-        image.append_dont_care(extra_padding)
-    image.append_raw(footer_blob_with_padding)
+      with ImageHandler(target_filename) as out_image:
+        out_image.truncate(footer.vbmeta_offset)
+        out_image.append_raw(vbmeta_blob_with_padding)
+        if extra_padding > 0:
+          out_image.append_dont_care(extra_padding)
+        out_image.append_raw(footer_blob_with_padding)
+    except BaseException:
+      if created_output:
+        with contextlib.suppress(OSError):
+          os.unlink(target_filename)
+      raise
 
   def _create_new_auth_blob(self, header, aux_blob, new_key, algorithm_name,
                             signing_helper, signing_helper_with_files):
@@ -4704,7 +4733,8 @@ class Avb(object):
     return bytearray(
         vbmeta_blob[aux_offset:aux_offset + header.auxiliary_data_block_size])
 
-  def _replace_public_key_in_aux_blob(self, aux_blob, header, new_key):
+  def _replace_public_key_in_aux_blob(self, aux_blob, header, new_key,
+                                      extra_descriptors_blob=b''):
     """Replaces the public key within an auxiliary data block.
 
     This function rebuilds the auxiliary data block with the new public key,
@@ -4714,17 +4744,22 @@ class Avb(object):
       aux_blob: The original auxiliary data block.
       header: The original AvbVBMetaHeader.
       new_key: The new RSAPublicKey to embed.
+      extra_descriptors_blob: Extra descriptors data to append to the existing
+        descriptors.
 
     Returns:
-      A tuple containing the new auxiliary data block (with padding) and
-      the size of the new public key.
+      A tuple containing the new auxiliary data block (with padding),
+      the size of the descriptors blob, and the size of the new public key.
     """
     encoded_new_key = new_key.encode()
     # Extract original components from the old aux_blob.
-    descriptors_blob = aux_blob[0:header.descriptors_size]
-    pkmd_offset = header.public_key_offset + header.public_key_size
-    pkmd_blob = aux_blob[pkmd_offset:pkmd_offset +
-                       header.public_key_metadata_size]
+    descriptors_blob = (
+        aux_blob[header.descriptors_offset:
+                 header.descriptors_offset + header.descriptors_size] +
+        extra_descriptors_blob)
+    pkmd_blob = aux_blob[header.public_key_metadata_offset:
+                         header.public_key_metadata_offset +
+                         header.public_key_metadata_size]
 
     # Build the new aux_blob without padding.
     new_aux_blob_unpadded = bytearray()
@@ -4734,15 +4769,16 @@ class Avb(object):
 
     # Calculate new sizes and add padding.
     new_public_key_size = len(encoded_new_key)
+    new_descriptors_size = len(descriptors_blob)
     new_aux_size = round_to_multiple(len(new_aux_blob_unpadded), 64)
 
     padding_needed = new_aux_size - len(new_aux_blob_unpadded)
     new_aux_blob_padded = new_aux_blob_unpadded + (b'\0' * padding_needed)
 
-    return new_aux_blob_padded, new_public_key_size
+    return new_aux_blob_padded, new_descriptors_size, new_public_key_size
 
-  def _prepare_resigned_header(self, header, new_alg, new_pk_size,
-                               new_aux_blob_size):
+  def _prepare_resigned_header(self, header, new_alg, new_descriptors_size,
+                               new_pk_size, new_aux_blob_size):
     """Creates a new VBMeta header for the resigned image.
 
     This function updates the header with the new algorithm and block sizes.
@@ -4750,6 +4786,7 @@ class Avb(object):
     Args:
       header: The original AvbVBMetaHeader.
       new_alg: The new Algorithm object.
+      new_descriptors_size: The size of the descriptors block.
       new_pk_size: The size of the new public key.
       new_aux_blob_size: The size of the new auxiliary data block.
 
@@ -4760,16 +4797,25 @@ class Avb(object):
     new_header.algorithm_type = new_alg.algorithm_type
     new_header.authentication_data_block_size = round_to_multiple(
         new_alg.hash_num_bytes + new_alg.signature_num_bytes, 64)
+    new_header.hash_offset = 0
     new_header.hash_size = new_alg.hash_num_bytes
-    new_header.signature_size = new_alg.signature_num_bytes
     new_header.signature_offset = new_alg.hash_num_bytes
+    new_header.signature_size = new_alg.signature_num_bytes
+    new_header.descriptors_offset = 0
+    new_header.descriptors_size = new_descriptors_size
+    new_header.public_key_offset = (
+        new_descriptors_size if new_pk_size > 0 else 0)
     new_header.public_key_size = new_pk_size
+    new_header.public_key_metadata_offset = (
+        (new_descriptors_size + new_pk_size)
+        if new_header.public_key_metadata_size > 0 else 0)
     new_header.auxiliary_data_block_size = new_aux_blob_size
     return new_header
 
   def resign_image(self, image_filename, key_path, algorithm_name,
                    signing_helper, signing_helper_with_files, auto_resize,
-                   rollback_index):
+                   rollback_index, *, output_filename=None,
+                   kernel_cmdlines=None):
     """Resigns an image with a new key and algorithm.
 
     This method handles both images with a VBMeta footer and standalone
@@ -4789,45 +4835,79 @@ class Avb(object):
       auto_resize: If True, allows the image to be resized if the new key
           requires more space than is available.
       rollback_index: If not None, the rollback index to use in the new header.
+      output_filename: If specified, write the resigned image to this file
+          instead of modifying image_filename in place.
+      kernel_cmdlines: List of kernel command-lines to append.
 
     Raises:
       AvbError: If the original signature cannot be verified, if resizing is
           required but not permitted, or if any other error occurs during
           the resigning process.
     """
-    image = ImageHandler(image_filename)
-    footer, header, _descriptors, original_image_size = self._parse_image(image)
+    with ImageHandler(image_filename, read_only=True) as src_image:
+      footer, header, _descriptors, original_image_size = self._parse_image(
+          src_image)
+      src_block_size = src_image.block_size
+      src_is_sparse = src_image.is_sparse
+      vbmeta_blob = self._load_vbmeta_blob(src_image)
 
-    vbmeta_blob = self._load_vbmeta_blob(image)
     if not verify_vbmeta_signature(header, vbmeta_blob):
       raise AvbError('VBMeta signature verification failed. Refusing to '
                      'resign image.')
+
+    extra_descriptors_blob = bytearray()
+    for cmdline in (kernel_cmdlines or ()):
+      desc = AvbKernelCmdlineDescriptor()
+      desc.flags = 0
+      desc.kernel_cmdline = cmdline
+      extra_descriptors_blob.extend(desc.encode())
 
     with load_public_key(key_path) as new_key:
       new_alg = ALGORITHMS[algorithm_name]
 
       aux_blob = self._extract_aux_blob(header, vbmeta_blob)
-      new_aux_blob, new_pk_size = self._replace_public_key_in_aux_blob(
-          aux_blob, header, new_key)
+      new_aux_blob, new_descriptors_size, new_pk_size = (
+          self._replace_public_key_in_aux_blob(
+              aux_blob, header, new_key, extra_descriptors_blob))
 
-      new_header = self._prepare_resigned_header(header, new_alg, new_pk_size,
-                                                len(new_aux_blob))
+      new_header = self._prepare_resigned_header(
+          header, new_alg, new_descriptors_size, new_pk_size, len(new_aux_blob))
       if rollback_index is not None:
         new_header.rollback_index = rollback_index
+
+      new_vbmeta_size = (
+          AvbVBMetaHeader.SIZE +
+          new_header.authentication_data_block_size +
+          len(new_aux_blob))
+      if new_vbmeta_size > self.MAX_VBMETA_SIZE:
+        raise AvbError('VBMeta image size of {} exceeds maximum size of '
+                       '{}.'.format(new_vbmeta_size, self.MAX_VBMETA_SIZE))
+      if not footer:
+        if not auto_resize and new_vbmeta_size > original_image_size:
+          raise AvbError('New vbmeta blob is larger than the original '
+                         'image. Use --auto_resize to enlarge the image.')
+        extra_padding = (
+            0 if auto_resize else original_image_size - new_vbmeta_size)
+      else:
+        padded_vbmeta_size = round_to_multiple(new_vbmeta_size, src_block_size)
+        min_image_size = (
+            footer.vbmeta_offset + padded_vbmeta_size + src_block_size)
+        if not auto_resize and min_image_size > original_image_size:
+          raise AvbError('VbMeta has grown and there is not enough padding. '
+                         'Use --auto_resize or `avbtool resize_image` to grow '
+                         'the image.')
+        extra_padding = (
+            0 if auto_resize else original_image_size - min_image_size)
 
       new_auth_blob = self._create_new_auth_blob(
           new_header, new_aux_blob, new_key, algorithm_name, signing_helper,
           signing_helper_with_files)
 
     new_vbmeta_blob = new_header.encode() + new_auth_blob + new_aux_blob
-
-    if footer:
-        new_footer = AvbFooter(footer.encode())
-        new_footer.vbmeta_size = len(new_vbmeta_blob)
-    else:
-        new_footer = None
-
-    self._write_resigned_image(image, new_footer, new_vbmeta_blob, auto_resize)
+    assert len(new_vbmeta_blob) == new_vbmeta_size
+    self._write_resigned_image(
+        image_filename, output_filename, footer, new_vbmeta_blob,
+        extra_padding, src_block_size, src_is_sparse)
 
 def calc_hash_level_offsets(image_size, block_size, digest_size):
   """Calculate the offsets of all the hash-levels in a Merkle-tree.
@@ -5648,6 +5728,10 @@ class AvbTool(object):
     sub_parser.add_argument('--image',
                             help='Image to resign',
                             required=True)
+    sub_parser.add_argument(
+        '--output',
+        default=None,
+        help='Output file name (defaults to modifying --image in-place)')
     sub_parser.add_argument('--key',
                             help='Path to RSA private key file',
                             required=True)
@@ -5670,6 +5754,12 @@ class AvbTool(object):
                             help='Rollback Index',
                             type=parse_number,
                             default=None)
+    sub_parser.add_argument(
+        '--kernel_cmdline',
+        action='append',
+        default=None,
+        metavar='CMDLINE',
+        help='Kernel cmdline to append.')
 
     sub_parser.set_defaults(func=self.resign_image)
 
@@ -5917,10 +6007,16 @@ Please use '--hash_algorithm sha256'.
 
   def resign_image(self, args):
     """Implements the 'resign_image' sub-command."""
-    self.avb.resign_image(args.image, args.key, args.algorithm,
-                          args.signing_helper,
-                          args.signing_helper_with_files, args.auto_resize,
-                          args.rollback_index)
+    self.avb.resign_image(
+        args.image,
+        args.key,
+        args.algorithm,
+        args.signing_helper,
+        args.signing_helper_with_files,
+        args.auto_resize,
+        args.rollback_index,
+        output_filename=args.output,
+        kernel_cmdlines=args.kernel_cmdline)
 
 
 if __name__ == '__main__':
